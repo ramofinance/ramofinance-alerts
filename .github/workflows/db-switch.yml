@@ -6,10 +6,15 @@ on:
     - cron: "0 2 1,16 * *"
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: "Only compare the two databases, change nothing"
+      mode:
+        description: "dry = only compare, copy = copy data but do not switch, full = copy and switch"
+        type: choice
+        options: [dry, copy, full]
+        default: dry
+      force:
+        description: "Copy even if the idle database has more users"
         type: boolean
-        default: true
+        default: false
 
 jobs:
   switch:
@@ -40,8 +45,12 @@ jobs:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
-            npm run db:switch -w backend -- --dry
-          else
-            npm run db:switch -w backend
+          FLAGS=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            case "${{ inputs.mode }}" in
+              dry) FLAGS="--dry" ;;
+              copy) FLAGS="--no-flip" ;;
+            esac
+            if [ "${{ inputs.force }}" = "true" ]; then FLAGS="$FLAGS --force"; fi
           fi
+          npm run db:switch -w backend -- $FLAGS
