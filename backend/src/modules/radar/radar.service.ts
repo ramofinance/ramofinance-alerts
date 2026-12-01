@@ -26,7 +26,6 @@ import {
 } from "./radar-streams.service";
 
 const SIGNAL_COOLDOWN_MS = 4 * 60 * 60 * 1000;
-const WORKER_INTERVAL_MS = 10_000;
 const RETRY_DELAY_MS = 60_000;
 const MAX_ATTEMPTS = 3;
 const PRELIMINARY_CEX_LIMIT = 24;
@@ -107,7 +106,7 @@ type RadarSettings = {
 };
 
 let scanTimer: NodeJS.Timeout | undefined;
-let notificationTimer: NodeJS.Timeout | undefined;
+let notificationRetryTimer: NodeJS.Timeout | undefined;
 let scanRunning = false;
 let deliveryRunning = false;
 
@@ -659,6 +658,7 @@ export const processRadarNotifications = async () => {
       where: { status: TelegramNotificationStatus.PENDING, scheduledAt: { lte: new Date() } },
       orderBy: { scheduledAt: "asc" }, take: 20
     });
+    let needsRetry = false;
     for (const job of jobs) {
       const claimed = await prisma.radarNotification.updateMany({
         where: { id: job.id, status: TelegramNotificationStatus.PENDING },
@@ -669,6 +669,7 @@ export const processRadarNotifications = async () => {
         inline_keyboard: [[{ text: "Open RAMO Finance", web_app: { url: env.TELEGRAM_WEBAPP_URL } }]]
       } : undefined).catch((error) => ({ sent: false, reason: error instanceof Error ? error.message : "Unknown error" }));
       const attempts = job.attempts + 1;
+      if (!result.sent && attempts < MAX_ATTEMPTS) needsRetry = true;
       await prisma.radarNotification.update({
         where: { id: job.id },
         data: result.sent ? {
@@ -679,6 +680,14 @@ export const processRadarNotifications = async () => {
           scheduledAt: new Date(Date.now() + RETRY_DELAY_MS)
         }
       });
+    }
+    // No constant polling: the free Neon database only sleeps when nothing queries it. If a send failed and is waiting
+    // for a retry, wake up once after the retry delay; otherwise the next run happens after the next scan.
+    if (needsRetry && !notificationRetryTimer) {
+      notificationRetryTimer = setTimeout(() => {
+        notificationRetryTimer = undefined;
+        void processRadarNotifications().catch(() => undefined);
+      }, RETRY_DELAY_MS + 1_000);
     }
   } finally {
     deliveryRunning = false;
@@ -780,19 +789,19 @@ export const radarService = {
 };
 
 export const startRadarWorkers = () => {
-  if (!env.RADAR_ENABLED || scanTimer || notificationTimer) return;
+  if (!env.RADAR_ENABLED || scanTimer) return;
   startRadarStreams();
-  void runRadarScan().catch(() => undefined);
-  void processRadarNotifications().catch(() => undefined);
-  scanTimer = setInterval(() => void runRadarScan().catch(() => undefined), env.RADAR_SCAN_INTERVAL_MS);
-  notificationTimer = setInterval(() => void processRadarNotifications().catch(() => undefined), WORKER_INTERVAL_MS);
+  // Deliver notifications right after every scan instead of polling the database every few seconds.
+  const scanThenDeliver = () => runRadarScan().catch(() => undefined).finally(() => void processRadarNotifications().catch(() => undefined));
+  void scanThenDeliver();
+  scanTimer = setInterval(() => void scanThenDeliver(), env.RADAR_SCAN_INTERVAL_MS);
   logger.info({ intervalMs: env.RADAR_SCAN_INTERVAL_MS, public: env.RADAR_PUBLIC_ENABLED }, "Abnormal activity radar v3.4 started");
 };
 
 export const stopRadarWorkers = () => {
   if (scanTimer) clearInterval(scanTimer);
-  if (notificationTimer) clearInterval(notificationTimer);
+  if (notificationRetryTimer) clearTimeout(notificationRetryTimer);
   scanTimer = undefined;
-  notificationTimer = undefined;
+  notificationRetryTimer = undefined;
   stopRadarStreams();
 };

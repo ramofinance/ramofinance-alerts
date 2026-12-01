@@ -1,0 +1,47 @@
+name: Switch Neon database
+
+on:
+  schedule:
+    # 02:00 UTC on the 1st and the 16th of every month
+    - cron: "0 2 1,16 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only compare the two databases, change nothing"
+        type: boolean
+        default: true
+
+jobs:
+  switch:
+    name: Copy data to the idle Neon database and switch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate --schema database/prisma/schema.prisma
+
+      - name: Switch database
+        env:
+          DATABASE_URL_A: ${{ secrets.DATABASE_URL_A }}
+          DIRECT_URL_A: ${{ secrets.DIRECT_URL_A }}
+          DATABASE_URL_B: ${{ secrets.DATABASE_URL_B }}
+          DIRECT_URL_B: ${{ secrets.DIRECT_URL_B }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            npm run db:switch -w backend -- --dry
+          else
+            npm run db:switch -w backend
+          fi
