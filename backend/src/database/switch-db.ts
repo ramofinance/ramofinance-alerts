@@ -138,6 +138,7 @@ const migrateTarget = (target: DbPair) => {
 };
 
 const copyAll = async (source: PrismaClient, target: PrismaClient, models: string[]) => {
+  const copiedCounts: Record<string, number> = {};
   for (const model of [...models].reverse()) {
     await delegate(target, model).deleteMany({});
   }
@@ -170,8 +171,10 @@ const copyAll = async (source: PrismaClient, target: PrismaClient, models: strin
         if (rows.length < BATCH) break;
       }
     }
+    copiedCounts[model] = copied;
     log(`copied ${model}: ${copied}`);
   }
+  return copiedCounts;
 };
 
 const main = async () => {
@@ -220,14 +223,20 @@ const main = async () => {
       return;
     }
 
-    await copyAll(source, target, models);
+    const copiedCounts = await copyAll(source, target, models);
 
+    // The live backend keeps writing while the copy runs (for example price history), so the table size read before
+    // the copy can differ from what was copied. The check that matters: the idle database holds exactly what was read.
     const after = await counts(target, models);
-    const mismatches = models.filter((model) => after[model] !== sourceCounts[model]);
+    const mismatches = models.filter((model) => after[model] !== copiedCounts[model]);
     if (mismatches.length) {
-      fail(`Row counts differ after copy for: ${mismatches.join(", ")}. ACTIVE_DB was NOT changed. Run it again.`);
+      fail(`Row counts in the idle database differ from what was copied for: ${mismatches.map((model) => `${model} (copied ${copiedCounts[model]}, stored ${after[model]})`).join(", ")}. ACTIVE_DB was NOT changed. Run it again.`);
     }
-    log("row counts match for every table");
+    const drifted = models.filter((model) => copiedCounts[model] !== sourceCounts[model]);
+    if (drifted.length) {
+      log(`note: the live database changed during the copy for: ${drifted.map((model) => `${model} (${sourceCounts[model]} -> ${copiedCounts[model]})`).join(", ")}`);
+    }
+    log("every table in the idle database matches what was copied");
 
     if (NO_FLIP) {
       log(`copy finished. ACTIVE_DB left as ${activeSlot} (--no-flip)`);
